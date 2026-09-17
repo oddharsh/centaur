@@ -55,6 +55,9 @@ pub(crate) enum Capability {
     /// Reading decrypted Slack bot configs for `slackbotv2`. Granted only to
     /// the Slack ingress credential, never to the static admin key.
     SlackBotsRead,
+    /// Registering a Slack real-time search context from a signed Slack
+    /// event. Granted only to the Slack ingress credential.
+    SlackSearchContextsWrite,
     // Console session API.
     ConsoleRead,
     ConsolePending,
@@ -111,6 +114,7 @@ impl Capability {
             Self::SlackExternalTeamsRead => "slack_external_teams.read",
             Self::SlackExternalTeamsWrite => "slack_external_teams.write",
             Self::SlackBotsRead => "slack_bots.read",
+            Self::SlackSearchContextsWrite => "slack_search_contexts.write",
             Self::ConsoleRead => "console.read",
             Self::ConsolePending => "console.pending",
             Self::ConsoleUser => "console.user",
@@ -127,7 +131,7 @@ impl Capability {
     /// Parses a sandbox token capability name. Unknown names are ignored so a
     /// newer proxy-sync can add one without breaking an older api-rs.
     pub(crate) fn from_str(name: &str) -> Option<Self> {
-        const ALL: [Capability; 22] = [
+        const ALL: [Capability; 23] = [
             Capability::SessionsRead,
             Capability::SessionsWrite,
             Capability::SessionsSandboxRelease,
@@ -140,6 +144,7 @@ impl Capability {
             Capability::SlackExternalTeamsRead,
             Capability::SlackExternalTeamsWrite,
             Capability::SlackBotsRead,
+            Capability::SlackSearchContextsWrite,
             Capability::ConsoleRead,
             Capability::ConsolePending,
             Capability::ConsoleUser,
@@ -204,7 +209,8 @@ impl Capability {
             | Self::SlackProxy
             | Self::SlackExternalTeamsRead
             | Self::SlackExternalTeamsWrite
-            | Self::SlackBotsRead => Surface::ApiRs,
+            | Self::SlackBotsRead
+            | Self::SlackSearchContextsWrite => Surface::ApiRs,
         }
     }
 }
@@ -411,6 +417,7 @@ impl ApiAuthConfig {
                 capabilities.push(Capability::WorkflowsActions);
                 capabilities.push(Capability::SlackExternalTeamsRead);
                 capabilities.push(Capability::SlackBotsRead);
+                capabilities.push(Capability::SlackSearchContextsWrite);
             }
             callers.push(static_caller(
                 spec.identity,
@@ -469,6 +476,7 @@ impl ApiAuthConfig {
                 Capability::WorkflowsActions,
                 Capability::SlackExternalTeamsRead,
                 Capability::SlackBotsRead,
+                Capability::SlackSearchContextsWrite,
             ],
             Some(&["slack:"]),
         )];
