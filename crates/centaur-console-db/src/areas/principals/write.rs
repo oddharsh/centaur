@@ -369,6 +369,72 @@ async fn persist_principal_row(
     Ok(query.fetch_one(&mut *conn).await?)
 }
 
+/// api-rs stamps this label on a Slack principal it creates while a Slack
+/// real-time search epoch is set (`SLACK_SEARCH_AUTO_ENROLL`).
+const SLACK_SEARCH_EPOCH_LABEL: &str = "centaur.slack_search_epoch";
+const SLACK_SEARCH_KINDS: [&str; 2] = ["slack_channel", "slack_dm"];
+
+/// The epoch a new Slack principal asks to be enrolled in, if any.
+fn slack_search_epoch(draft: &PrincipalDraft) -> Option<&str> {
+    if !SLACK_SEARCH_KINDS.contains(&draft.kind.as_deref()?) {
+        return None;
+    }
+    draft
+        .labels
+        .get(SLACK_SEARCH_EPOCH_LABEL)?
+        .as_str()
+        .filter(|epoch| !epoch.is_empty())
+}
+
+/// Resolves a new Slack principal's search-epoch role and applies the reviewed
+/// cohort's posture. The principal must start on that isolated role, never the
+/// broad default role, so a missing or ambiguous role refuses the create
+/// rather than fall through to the defaults.
+async fn enroll_in_slack_search_epoch(
+    conn: &mut PgConnection,
+    draft: &mut PrincipalDraft,
+) -> Result<Option<i64>> {
+    let Some(epoch) = slack_search_epoch(draft) else {
+        return Ok(None);
+    };
+    let role_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM roles WHERE NOT assign_by_default AND labels ->> $1 = $2 ORDER BY id",
+    )
+    .bind(SLACK_SEARCH_EPOCH_LABEL)
+    .bind(epoch)
+    .fetch_all(&mut *conn)
+    .await?;
+    let [role_id] = role_ids[..] else {
+        let mut validation = Validation::new();
+        validation.add(
+            "labels",
+            "centaur.slack_search_epoch does not match exactly one non-default role",
+        );
+        return Err(match validation.into_result() {
+            Err(errors) => PrincipalError::Validation(errors),
+            Ok(()) => unreachable!("a validation holding an error fails"),
+        });
+    };
+    draft.sandbox_sessions_read_enabled = Some(false);
+    draft.sandbox_observability_enabled = Some(false);
+    draft.sandbox_workflows_read_enabled = Some(false);
+    draft.sandbox_workflows_write_enabled = Some(false);
+    Ok(Some(role_id))
+}
+
+async fn assign_epoch_role(conn: &mut PgConnection, principal_id: i64, role_id: i64) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO principal_roles (principal_id, role_id, created_at, updated_at) \
+         VALUES ($1, $2, $3, $3)",
+    )
+    .bind(principal_id)
+    .bind(role_id)
+    .bind(timestamp::now())
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 async fn assign_default_roles(conn: &mut PgConnection, principal_id: i64) -> Result<()> {
     sqlx::query(
         "INSERT INTO principal_roles (principal_id, role_id, created_at, updated_at) \
@@ -396,10 +462,18 @@ async fn persist_principal(
         draft.link_console_user(conn).await?;
     }
     draft.apply_sandbox_repo_cache_label();
+    let epoch_role = if was_new {
+        enroll_in_slack_search_epoch(conn, &mut draft).await?
+    } else {
+        None
+    };
     validate_principal(conn, &draft).await?;
     let row = if was_new {
         let row = persist_principal_row(conn, &draft).await?;
-        assign_default_roles(conn, row.id).await?;
+        match epoch_role {
+            Some(role_id) => assign_epoch_role(conn, row.id, role_id).await?,
+            None => assign_default_roles(conn, row.id).await?,
+        }
         row
     } else {
         let changed = draft.sync_config_changed();

@@ -587,3 +587,114 @@ async fn concurrent_first_upserts_of_one_foreign_id_all_succeed() {
 
     fixture.cleanup().await;
 }
+
+async fn insert_epoch_role(fixture: &Fixture, suffix: &str, epoch: &str) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO roles (foreign_id, name, labels, assign_by_default, created_by_id, created_at, updated_at) \
+         VALUES ($1, $1, jsonb_build_object('centaur.slack_search_epoch', $2::text), false, $3, now(), now()) \
+         RETURNING id",
+    )
+    .bind(fixture.name(suffix))
+    .bind(epoch)
+    .bind(fixture.user_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap()
+}
+
+async fn role_ids(fixture: &Fixture, principal_id: i64) -> Vec<i64> {
+    sqlx::query_scalar(
+        "SELECT role_id FROM principal_roles WHERE principal_id = $1 ORDER BY role_id",
+    )
+    .bind(principal_id)
+    .fetch_all(&fixture.pool)
+    .await
+    .unwrap()
+}
+
+fn epoch_write(kind: &str, epoch: &str) -> PrincipalWrite {
+    let mut labels = serde_json::Map::new();
+    labels.insert(
+        "centaur.slack_search_epoch".to_owned(),
+        serde_json::Value::String(epoch.to_owned()),
+    );
+    PrincipalWrite {
+        kind: Some(Some(kind.to_owned())),
+        labels: Some(labels),
+        ..PrincipalWrite::default()
+    }
+}
+
+/// A new Slack principal carrying the search epoch label starts on that
+/// epoch's isolated role, never the default roles, with the reviewed cohort's
+/// sandbox capabilities off. An existing principal keeps its roles.
+#[tokio::test]
+async fn a_new_slack_principal_with_a_search_epoch_gets_only_the_epoch_role() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let epoch = fixture.name("epoch");
+    let role_id = insert_epoch_role(&fixture, "epoch-role", &epoch).await;
+
+    let (view, was_new) = upsert_principal(
+        &fixture.pool,
+        &fixture.name("epoch-channel"),
+        &epoch_write("slack_channel", &epoch),
+        fixture.user_id,
+    )
+    .await
+    .unwrap();
+    assert!(was_new);
+    assert_eq!(role_ids(&fixture, view.row.id).await, vec![role_id]);
+    assert!(!view.row.sandbox_sessions_read_enabled);
+    assert!(!view.row.sandbox_observability_enabled);
+    assert!(!view.row.sandbox_workflows_read_enabled);
+    assert!(!view.row.sandbox_workflows_write_enabled);
+
+    // A non-Slack kind with the same label falls back to the default roles.
+    let (other, _) = upsert_principal(
+        &fixture.pool,
+        &fixture.name("epoch-github-user"),
+        &epoch_write("github_user", &epoch),
+        fixture.user_id,
+    )
+    .await
+    .unwrap();
+    assert!(!role_ids(&fixture, other.row.id).await.contains(&role_id));
+
+    fixture.cleanup().await;
+}
+
+/// Without exactly one non-default role for the epoch, the create is refused
+/// rather than falling through to the default roles.
+#[tokio::test]
+async fn a_new_slack_principal_is_refused_without_exactly_one_epoch_role() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let epoch = fixture.name("lonely-epoch");
+
+    let missing = upsert_principal(
+        &fixture.pool,
+        &fixture.name("no-role"),
+        &epoch_write("slack_dm", &epoch),
+        fixture.user_id,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(keys(missing), vec!["labels".to_owned()]);
+
+    insert_epoch_role(&fixture, "twin-a", &epoch).await;
+    insert_epoch_role(&fixture, "twin-b", &epoch).await;
+    let ambiguous = upsert_principal(
+        &fixture.pool,
+        &fixture.name("two-roles"),
+        &epoch_write("slack_dm", &epoch),
+        fixture.user_id,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(keys(ambiguous), vec!["labels".to_owned()]);
+
+    fixture.cleanup().await;
+}

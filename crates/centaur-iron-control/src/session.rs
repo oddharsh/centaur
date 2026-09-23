@@ -15,8 +15,9 @@ use crate::IronControlClient;
 use crate::error::{IronControlError, Result};
 use crate::models::{Principal, PrincipalInput, SlackChannelPermissionInput};
 use crate::principal::{
-    PrincipalRef, derive_github_requester_principal, derive_principal_with_slack_team,
-    derive_slack_requester_principal, is_direct_message, slack_conversation_id,
+    PrincipalRef, SLACK_CHANNEL_KIND, SLACK_DM_KIND, derive_github_requester_principal,
+    derive_principal_with_slack_team, derive_slack_requester_principal, is_direct_message,
+    slack_conversation_id,
 };
 
 pub const SLACK_SEARCH_EPOCH_LABEL: &str = "centaur.slack_search_epoch";
@@ -26,6 +27,16 @@ pub fn configured_slack_search_epoch() -> Option<String> {
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
+}
+
+/// Whether Slack channels and users the API has never seen are created
+/// already enrolled in the configured epoch instead of being refused. The
+/// console attaches the epoch's isolated role in place of the default roles
+/// when it creates a principal carrying the label, so a new identity never
+/// holds the broad default role, even briefly.
+pub fn configured_slack_search_auto_enroll() -> bool {
+    std::env::var("SLACK_SEARCH_AUTO_ENROLL")
+        .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "True"))
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -67,6 +78,7 @@ impl<'a> SessionPrincipalMetadata<'a> {
 pub struct SessionRegistrar {
     client: IronControlClient,
     slack_search_epoch: Option<String>,
+    slack_search_auto_enroll: bool,
 }
 
 impl SessionRegistrar {
@@ -74,6 +86,7 @@ impl SessionRegistrar {
         Self {
             client,
             slack_search_epoch: configured_slack_search_epoch(),
+            slack_search_auto_enroll: configured_slack_search_auto_enroll(),
         }
     }
 
@@ -113,16 +126,8 @@ impl SessionRegistrar {
         let mut input = principal.to_principal_input();
         apply_slack_dm_email(thread_key, metadata.slack_user_email, &mut input);
         let existing = self.merge_existing_labels(&mut input).await?;
-        if thread_key.starts_with("slack:")
-            && self
-                .slack_search_epoch
-                .as_ref()
-                .is_some_and(|epoch| input.labels.get(SLACK_SEARCH_EPOCH_LABEL) != Some(epoch))
-        {
-            return Err(IronControlError::SlackSearchEnrollmentRequired);
-        }
-        let mut slack_permission =
-            session_slack_permission(thread_key, &input, existing.is_some());
+        self.admit_slack_search_principal(thread_key, &mut input, existing.is_some())?;
+        let mut slack_permission = session_slack_permission(thread_key, &input, existing.is_some());
         // Enrollment is sticky even while rollout is disabled. Re-registering
         // a DM must not silently restore its retired read capabilities.
         if input.labels.contains_key(SLACK_SEARCH_EPOCH_LABEL)
@@ -197,13 +202,7 @@ impl SessionRegistrar {
                 if existing.is_none() && !create_if_missing {
                     return Ok(None);
                 }
-                if thread_key.starts_with("slack:")
-                    && self.slack_search_epoch.as_ref().is_some_and(|epoch| {
-                        input.labels.get(SLACK_SEARCH_EPOCH_LABEL) != Some(epoch)
-                    })
-                {
-                    return Err(IronControlError::SlackSearchEnrollmentRequired);
-                }
+                self.admit_slack_search_principal(thread_key, &mut input, existing.is_some())?;
                 match principal_write(existing, create_if_missing) {
                     PrincipalWrite::UseExisting(principal) => Ok(Some(principal)),
                     PrincipalWrite::Upsert => {
@@ -217,6 +216,42 @@ impl SessionRegistrar {
 
     pub async fn get_principal(&self, principal: &str) -> Result<Principal> {
         self.client.get_principal(principal).await
+    }
+
+    /// The Slack search enrollment gate, run before any write. With an epoch
+    /// configured, a Slack principal must carry the matching label. When
+    /// auto-enroll is on, a Slack channel or user the console has never seen
+    /// is stamped with the label instead of refused, which makes the console
+    /// create it on the epoch's isolated role. A principal that already
+    /// exists without the label still fails closed: it may hold the broad
+    /// default role, and migrating it is an operator decision.
+    fn admit_slack_search_principal(
+        &self,
+        thread_key: &str,
+        input: &mut PrincipalInput,
+        exists: bool,
+    ) -> Result<()> {
+        let Some(epoch) = self
+            .slack_search_epoch
+            .as_ref()
+            .filter(|_| thread_key.starts_with("slack:"))
+        else {
+            return Ok(());
+        };
+        if input.labels.get(SLACK_SEARCH_EPOCH_LABEL) == Some(epoch) {
+            return Ok(());
+        }
+        let slack_kind = matches!(
+            input.kind.as_deref(),
+            Some(SLACK_CHANNEL_KIND | SLACK_DM_KIND)
+        );
+        if self.slack_search_auto_enroll && !exists && slack_kind {
+            input
+                .labels
+                .insert(SLACK_SEARCH_EPOCH_LABEL.to_owned(), epoch.clone());
+            return Ok(());
+        }
+        Err(IronControlError::SlackSearchEnrollmentRequired)
     }
 
     /// Fold an existing principal's labels under the freshly derived ones so
@@ -399,6 +434,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::models::IdentityInput;
 
     #[test]
     fn session_principal_metadata_prefers_slack_user_then_teams_ids() {
@@ -668,118 +704,297 @@ mod tests {
         assert_eq!(principal.foreign_id, "slack-user-t123-u123");
     }
 
-    #[tokio::test]
-    async fn slack_search_enrollment_blocks_new_and_unmarked_principals_before_upsert() {
-        fn unmarked(method: &str, path: &str) -> (&'static str, String) {
-            match (method, path) {
-                ("GET", "/api/v1/principals/lookup/slack-channel-t123-c123") => principal(
-                    "prn_channel",
-                    "slack-channel-t123-c123",
-                    json!({"managed-by": "centaur"}),
-                ),
-                ("GET", "/api/v1/principals/lookup/slack-user-t123-u123") => principal(
-                    "prn_user",
-                    "slack-user-t123-u123",
-                    json!({"managed-by": "centaur"}),
-                ),
-                ("GET", _) => not_found(),
-                _ => (
-                    "500 Internal Server Error",
-                    r#"{"error":"unexpected"}"#.to_owned(),
-                ),
-            }
-        }
-        fn missing(method: &str, _: &str) -> (&'static str, String) {
-            match method {
-                "GET" => not_found(),
-                _ => (
-                    "500 Internal Server Error",
-                    r#"{"error":"unexpected"}"#.to_owned(),
-                ),
+    /// The Console database these registrar tests write through, or `None` to
+    /// skip, matching `tests/in_process.rs`.
+    async fn console_pool() -> Option<sqlx::PgPool> {
+        let Ok(url) = std::env::var("CONSOLE_DB_TEST_DATABASE_URL") else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CONSOLE_DB_TEST_DATABASE_URL must be set in CI"
+            );
+            eprintln!(
+                "skipping: set CONSOLE_DB_TEST_DATABASE_URL to a database with Console's schema"
+            );
+            return None;
+        };
+        Some(
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .connect(&url)
+                .await
+                .expect("connect to the test database"),
+        )
+    }
+
+    /// Fresh Slack ids and an epoch per test, so runs share one database.
+    struct SlackFixture {
+        team: String,
+        channel: String,
+        dm: String,
+        user: String,
+        epoch: String,
+    }
+
+    impl SlackFixture {
+        fn new() -> Self {
+            let mut bytes = [0; 5];
+            getrandom::fill(&mut bytes).expect("operating system randomness");
+            let unique = hex::encode_upper(bytes);
+            Self {
+                team: format!("T{unique}"),
+                channel: format!("C{unique}"),
+                dm: format!("D{unique}"),
+                user: format!("U{unique}"),
+                epoch: format!("test-epoch-{unique}"),
             }
         }
 
-        for respond in [missing as StubResponder, unmarked] {
-            let (base_url, requests, server) = spawn_iron_control_stub(respond).await;
-            let mut registrar = SessionRegistrar::new(IronControlClient::new(base_url, "test-key"));
-            registrar.slack_search_epoch = Some("test-epoch".to_owned());
-            let result = registrar
-                .register_session(
-                    "slack:T123:C123:1.0",
-                    Some(&json!({"slack_team_id": "T123"})),
-                )
+        fn channel_thread(&self) -> String {
+            format!("slack:{}:{}:1.0", self.team, self.channel)
+        }
+
+        fn channel_foreign_id(&self) -> String {
+            format!("slack-channel-{}-{}", self.team, self.channel).to_lowercase()
+        }
+
+        fn user_foreign_id(&self) -> String {
+            format!("slack-user-{}-{}", self.team, self.user).to_lowercase()
+        }
+
+        fn channel_metadata(&self) -> Value {
+            json!({"slack_team_id": self.team})
+        }
+
+        fn requester_metadata(&self) -> Value {
+            json!({
+                "slack_team_id": self.team,
+                "slack_home_team_id": self.team,
+                "slack_user_id": self.user
+            })
+        }
+
+        async fn epoch_role(&self, client: &IronControlClient) -> String {
+            client
+                .upsert_role(&IdentityInput {
+                    foreign_id: format!("{}-role", self.epoch),
+                    name: format!("{} role", self.epoch),
+                    labels: BTreeMap::from([(
+                        SLACK_SEARCH_EPOCH_LABEL.to_owned(),
+                        self.epoch.clone(),
+                    )]),
+                })
+                .await
+                .expect("create the epoch role")
+                .id
+        }
+    }
+
+    async fn principal_exists(pool: &sqlx::PgPool, foreign_id: &str) -> bool {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM principals WHERE foreign_id = $1)")
+            .bind(foreign_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn principal_role_foreign_ids(pool: &sqlx::PgPool, foreign_id: &str) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT r.foreign_id FROM principal_roles pr \
+             JOIN principals p ON p.id = pr.principal_id \
+             JOIN roles r ON r.id = pr.role_id \
+             WHERE p.foreign_id = $1 ORDER BY r.foreign_id",
+        )
+        .bind(foreign_id)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    /// `(upload, download, history)` on the principal's own permission rows.
+    async fn slack_permissions(pool: &sqlx::PgPool, foreign_id: &str) -> Vec<(bool, bool, bool)> {
+        sqlx::query_as(
+            "SELECT s.upload_enabled, s.download_enabled, s.history_enabled \
+             FROM slack_channel_permissions s JOIN principals p ON p.id = s.principal_id \
+             WHERE p.foreign_id = $1",
+        )
+        .bind(foreign_id)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn slack_search_enrollment_blocks_new_and_unmarked_principals_before_upsert() {
+        let Some(pool) = console_pool().await else {
+            return;
+        };
+        let client = IronControlClient::new(pool.clone());
+
+        // A principal Console has never seen, with auto-enroll off.
+        let fixture = SlackFixture::new();
+        let mut registrar = SessionRegistrar::new(client.clone());
+        registrar.slack_search_epoch = Some(fixture.epoch.clone());
+        let session = registrar
+            .register_session(&fixture.channel_thread(), Some(&fixture.channel_metadata()))
+            .await;
+        assert!(matches!(
+            session,
+            Err(IronControlError::SlackSearchEnrollmentRequired)
+        ));
+        let requester = registrar
+            .register_requester(
+                &fixture.channel_thread(),
+                Some(&fixture.requester_metadata()),
+            )
+            .await;
+        assert!(matches!(
+            requester,
+            Err(IronControlError::SlackSearchEnrollmentRequired)
+        ));
+        assert!(!principal_exists(&pool, &fixture.channel_foreign_id()).await);
+        assert!(!principal_exists(&pool, &fixture.user_foreign_id()).await);
+
+        // Principals that exist without the epoch label stay refused whether
+        // or not auto-enroll is on: they may hold the default role.
+        for auto_enroll in [false, true] {
+            let fixture = SlackFixture::new();
+            for (foreign_id, kind) in [
+                (fixture.channel_foreign_id(), "slack_channel"),
+                (fixture.user_foreign_id(), "slack_dm"),
+            ] {
+                client
+                    .upsert_principal(&PrincipalInput {
+                        foreign_id,
+                        name: "Unmarked".to_owned(),
+                        labels: BTreeMap::from([("managed-by".to_owned(), "centaur".to_owned())]),
+                        kind: Some(kind.to_owned()),
+                        slack_user_id: None,
+                        slack_channel_id: None,
+                        slack_team_id: Some(fixture.team.clone()),
+                        slack_email: None,
+                    })
+                    .await
+                    .expect("create an unmarked principal");
+            }
+            let mut registrar = SessionRegistrar::new(client.clone());
+            registrar.slack_search_epoch = Some(fixture.epoch.clone());
+            registrar.slack_search_auto_enroll = auto_enroll;
+            let session = registrar
+                .register_session(&fixture.channel_thread(), Some(&fixture.channel_metadata()))
                 .await;
             assert!(matches!(
-                result,
+                session,
                 Err(IronControlError::SlackSearchEnrollmentRequired)
             ));
             let requester = registrar
                 .register_requester(
-                    "slack:T123:C123:1.0",
-                    Some(&json!({
-                        "slack_team_id": "T123",
-                        "slack_home_team_id": "T123",
-                        "slack_user_id": "U123"
-                    })),
+                    &fixture.channel_thread(),
+                    Some(&fixture.requester_metadata()),
                 )
                 .await;
             assert!(matches!(
                 requester,
                 Err(IronControlError::SlackSearchEnrollmentRequired)
             ));
-            assert!(
-                requests
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .all(|request| request.method == "GET")
+            assert_eq!(
+                principal_role_foreign_ids(&pool, &fixture.channel_foreign_id()).await,
+                principal_role_foreign_ids(&pool, &fixture.user_foreign_id()).await,
             );
-            server.abort();
         }
     }
 
+    /// With auto-enroll on, a new channel and requester are created already
+    /// labelled with the epoch, on the epoch's isolated role only, and the
+    /// channel's Slack permission grants upload but not download or history.
+    #[tokio::test]
+    async fn slack_search_auto_enroll_labels_new_principals_before_create() {
+        let Some(pool) = console_pool().await else {
+            return;
+        };
+        let client = IronControlClient::new(pool.clone());
+        let fixture = SlackFixture::new();
+        fixture.epoch_role(&client).await;
+        let mut registrar = SessionRegistrar::new(client.clone());
+        registrar.slack_search_epoch = Some(fixture.epoch.clone());
+        registrar.slack_search_auto_enroll = true;
+
+        let channel = registrar
+            .register_session(&fixture.channel_thread(), Some(&fixture.channel_metadata()))
+            .await
+            .unwrap();
+        let requester = registrar
+            .register_requester(
+                &fixture.channel_thread(),
+                Some(&fixture.requester_metadata()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        for principal in [&channel, &requester] {
+            assert_eq!(
+                principal.labels.get(SLACK_SEARCH_EPOCH_LABEL),
+                Some(&fixture.epoch)
+            );
+            assert!(!principal.sandbox_observability_enabled);
+        }
+        let role = format!("{}-role", fixture.epoch);
+        assert_eq!(
+            principal_role_foreign_ids(&pool, &fixture.channel_foreign_id()).await,
+            vec![role.clone()]
+        );
+        assert_eq!(
+            principal_role_foreign_ids(&pool, &fixture.user_foreign_id()).await,
+            vec![role]
+        );
+        assert_eq!(
+            slack_permissions(&pool, &fixture.channel_foreign_id()).await,
+            vec![(true, false, false)]
+        );
+    }
+
+    /// Registering a DM for an enrolled user never turns download or history
+    /// back on, with or without the epoch configured.
     #[tokio::test]
     async fn slack_search_enrolled_dm_registration_never_restores_read_permissions() {
-        fn enrolled(method: &str, path: &str) -> (&'static str, String) {
-            match (method, path) {
-                ("GET", "/api/v1/principals/lookup/slack-user-t123-u123")
-                | ("PUT", "/api/v1/principals/slack-user-t123-u123") => principal(
-                    "prn_user",
-                    "slack-user-t123-u123",
-                    json!({SLACK_SEARCH_EPOCH_LABEL: "test-epoch"}),
-                ),
-                ("POST", "/api/v1/principals/prn_user/slack_channel_permissions") => {
-                    ("200 OK", r#"{"data":{"ok":true}}"#.to_owned())
-                }
-                _ => not_found(),
-            }
-        }
+        let Some(pool) = console_pool().await else {
+            return;
+        };
+        let client = IronControlClient::new(pool.clone());
 
         for enabled in [false, true] {
-            let (base_url, requests, server) = spawn_iron_control_stub(enrolled).await;
-            let mut registrar = SessionRegistrar::new(IronControlClient::new(base_url, "test-key"));
-            registrar.slack_search_epoch = enabled.then(|| "test-epoch".to_owned());
+            let fixture = SlackFixture::new();
+            fixture.epoch_role(&client).await;
+            client
+                .upsert_principal(&PrincipalInput {
+                    foreign_id: fixture.user_foreign_id(),
+                    name: "Enrolled".to_owned(),
+                    labels: BTreeMap::from([(
+                        SLACK_SEARCH_EPOCH_LABEL.to_owned(),
+                        fixture.epoch.clone(),
+                    )]),
+                    kind: Some("slack_dm".to_owned()),
+                    slack_user_id: Some(fixture.user.clone()),
+                    slack_channel_id: None,
+                    slack_team_id: Some(fixture.team.clone()),
+                    slack_email: None,
+                })
+                .await
+                .expect("create an enrolled DM user");
+
+            let mut registrar = SessionRegistrar::new(client.clone());
+            registrar.slack_search_epoch = enabled.then(|| fixture.epoch.clone());
             registrar
                 .register_session(
-                    "slack:T123:D123:1.0",
-                    Some(&json!({"slack_team_id": "T123", "slack_user_id": "U123"})),
+                    &format!("slack:{}:{}:1.0", fixture.team, fixture.dm),
+                    Some(&json!({"slack_team_id": fixture.team, "slack_user_id": fixture.user})),
                 )
                 .await
                 .unwrap();
-            let permission = requests
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|request| {
-                    request.method == "POST"
-                        && request.path == "/api/v1/principals/prn_user/slack_channel_permissions"
-                })
-                .and_then(|request| request.body.clone())
-                .expect("DM registration writes its Slack permission");
-            assert_eq!(permission["data"]["upload_enabled"], true);
-            assert_eq!(permission["data"]["download_enabled"], false);
-            assert_eq!(permission["data"]["history_enabled"], false);
-            server.abort();
+            assert_eq!(
+                slack_permissions(&pool, &fixture.user_foreign_id()).await,
+                vec![(true, false, false)]
+            );
         }
     }
 
