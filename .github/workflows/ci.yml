@@ -721,7 +721,7 @@ jobs:
 
   connector-checks:
     name: Code Mode connectors lint, typecheck, and tests
-    runs-on: depot-ubuntu-24.04-16
+    runs-on: ${{ github.repository == 'paradigmxyz/centaur' && 'depot-ubuntu-24.04-16' || 'ubuntu-24.04' }}
     needs: ci_changes
     if: needs.ci_changes.outputs.connector_checks == 'true'
     steps:
