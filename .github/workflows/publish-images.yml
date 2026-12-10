@@ -26,6 +26,16 @@ on:
       - .agents/skills/**
   pull_request:
   workflow_dispatch:
+    inputs:
+      services:
+        description: "Comma-separated services to publish, or all"
+        type: string
+        default: all
+      rust_build_profile:
+        description: "Use release for production deployments"
+        type: choice
+        options: [debug, release]
+        default: debug
 
 concurrency:
   group: publish-images-${{ github.ref }}
@@ -38,12 +48,13 @@ permissions:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAMESPACE: paradigmxyz/centaur
-  IMAGE_SOURCE: https://github.com/paradigmxyz/centaur
-  # Main/tags keep optimized release images. PRs and manual branch publishes
-  # use debug builds so staging/dev iteration does not spend minutes optimizing
-  # Rust binaries that are immediately replaced by the next test build.
-  RUST_BUILD_PROFILE: ${{ (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && 'debug' || 'release' }}
+  # A fork publishes to its own namespace (GitHub repository names are
+  # lowercase on this fork; GHCR requires lowercase).
+  IMAGE_NAMESPACE: ${{ github.repository }}
+  IMAGE_SOURCE: ${{ github.server_url }}/${{ github.repository }}
+  # Main/tags keep optimized release images. Manual publishes default to debug,
+  # but production releases can request the same release profile as main.
+  RUST_BUILD_PROFILE: ${{ inputs.rust_build_profile || ((github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && 'debug' || 'release') }}
 
 jobs:
   # Build and push each image with Depot's hosted builders. Passing both
@@ -53,8 +64,10 @@ jobs:
   # amd64-only to keep iteration fast. Fork PRs skip the job so untrusted
   # changes do not run on the hosted image builders.
   build:
-    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork }}
-    runs-on: depot-ubuntu-24.04
+    # Forks publish only on explicit dispatch, on GitHub-hosted Buildx.
+    # Upstream keeps Depot for push/PR publishing, excluding untrusted fork PRs.
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.repository == 'paradigmxyz/centaur' && (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork)) }}
+    runs-on: ${{ github.repository == 'paradigmxyz/centaur' && 'depot-ubuntu-24.04' || 'ubuntu-24.04' }}
     # Warm builds finish in a few minutes and a cold agent build in well under
     # this. A stalled remote build step otherwise holds the run (and, on main,
     # the non-cancelling concurrency group) for the 6h default.
@@ -140,15 +153,45 @@ jobs:
             target: ""
 
     steps:
+      - name: Select ${{ matrix.service }}
+        id: select
+        env:
+          REQUESTED_SERVICES: ${{ inputs.services || 'all' }}
+          SERVICE: ${{ matrix.service }}
+        run: |
+          requested=",${REQUESTED_SERVICES// /},"
+          if [[ "$requested" == ",all," || "$requested" == *",$SERVICE,"* ]]; then
+            echo "selected=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "selected=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout
+        if: steps.select.outputs.selected == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Reclaim hosted runner disk for fork image builds
+        if: steps.select.outputs.selected == 'true' && github.repository != 'paradigmxyz/centaur'
+        run: |
+          # Image toolchains run inside Docker. Reclaim only unused SDKs on
+          # this disposable runner; retain Docker, Node, Python and the checkout.
+          df -h / /var/lib/docker
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet \
+            /usr/local/.ghcup /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h / /var/lib/docker
+
       - name: Set up Depot
+        if: steps.select.outputs.selected == 'true' && github.repository == 'paradigmxyz/centaur'
         uses: depot/setup-action@91bc8495a33ebfc504ffc89e5674379ccf23c29c # v1.7.2
 
+      - name: Set up Docker Buildx for fork publish
+        if: steps.select.outputs.selected == 'true' && github.repository != 'paradigmxyz/centaur'
+        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+
       - name: Log in to GHCR
+        if: steps.select.outputs.selected == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
@@ -157,6 +200,7 @@ jobs:
 
       - name: Compute image tags for ${{ matrix.image }}
         id: meta
+        if: steps.select.outputs.selected == 'true'
         env:
           IMAGE_REF: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.image }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -188,6 +232,7 @@ jobs:
 
       - name: Build and push ${{ matrix.image }}
         id: build
+        if: steps.select.outputs.selected == 'true' && github.repository == 'paradigmxyz/centaur'
         uses: depot/build-push-action@0f27be7c41d76663a98518dfe68f1c46582242c4 # v1.19.0
         with:
           project: d8qqlh1bmq
@@ -205,10 +250,30 @@ jobs:
           build-args: |
             RUST_BUILD_PROFILE=${{ env.RUST_BUILD_PROFILE }}
 
+      - name: Build and push ${{ matrix.image }} with Buildx
+        if: steps.select.outputs.selected == 'true' && github.repository != 'paradigmxyz/centaur'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.title=${{ matrix.image }}
+            org.opencontainers.image.source=${{ env.IMAGE_SOURCE }}
+            org.opencontainers.image.url=${{ env.IMAGE_SOURCE }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          build-args: |
+            RUST_BUILD_PROFILE=${{ env.RUST_BUILD_PROFILE }}
+          cache-from: type=gha,scope=${{ matrix.service }}-${{ env.RUST_BUILD_PROFILE }}
+          cache-to: type=gha,scope=${{ matrix.service }}-${{ env.RUST_BUILD_PROFILE }},mode=max
+
   notify-centaur-paradigm:
     name: Notify Paradigm Overlay
     needs: build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.repository == 'paradigmxyz/centaur' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: depot-ubuntu-24.04
     environment: centaur-paradigm-dispatch
     permissions: {}
