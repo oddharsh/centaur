@@ -98,6 +98,9 @@ follows instructions.
   are serialized per thread.
 - RFC 0005 (draft) adds a per-turn requester principal, which identifies the
   person allowed to approve a channel turn's actions.
+- A running execution accepts steer input (`HarnessServer::stdin_for_steer`
+  in `crates/harness-server`). In a channel, the person steering need not be
+  the turn's requester.
 
 ## Design
 
@@ -175,6 +178,7 @@ A `session_actions` table in api-rs:
 | `id` | `act_` ULID; doubles as the provider idempotency key where supported |
 | `session_id`, `execution_id`, `thread_key` | where it was queued |
 | `principal_id`, `requester_principal_id` | whose credential applies it; who may approve (RFC 0005) |
+| `input_principal_ids` | every principal whose input reached the execution before this action was queued: the requester plus anyone who steered |
 | `tool`, `method`, `kind`, `delivery` | from the manifest |
 | `payload` | `jsonb`, capped (64 KiB); file bytes go to object storage by digest |
 | `description` | rendered fields plus `complete: bool` |
@@ -205,6 +209,34 @@ clicker's Slack user ID against the allowed approvers:
 
 Anyone else's click gets an ephemeral "you can't approve this" and changes
 nothing.
+
+#### Steered turns
+
+A steer adds input to the running execution, so actions it causes land on
+that execution's card. When someone other than the requester steers, the
+requester alone could end up approving actions another person asked for,
+with nothing on the card saying so.
+
+The rule:
+
+- api-rs records each steer's principal on the execution. Each queued action
+  stores the set of principals whose input arrived before it was queued
+  (`input_principal_ids`).
+- The card names every principal in that set other than the requester
+  ("Also steered by") on each action they could have shaped.
+- Approval stays with the requester (or the integration allowlist). A steerer
+  gets no approval right from steering, because apply runs with the session
+  principal's authority, which the steerer doesn't hold.
+
+The set records who could have caused an action, not who did. Once inputs
+share a context, the harness can't say which one produced a given tool call,
+so the card discloses every candidate instead of guessing. Refusing steers
+from non-requesters during a gated turn would also close the gap, but it
+would block the ordinary channel case of a teammate correcting a running
+turn.
+
+Steer text never counts as a decision. "Yes, send it" typed as a steer is
+input to the agent; approval identity still comes only from `block_actions`.
 
 `await-decision` actions put the same card up immediately, mid-turn, and the
 SDK call blocks until the decision or a timeout (default 10 minutes, then
