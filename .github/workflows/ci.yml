@@ -429,6 +429,17 @@ jobs:
             < crates/centaur-session-sqlx/migrations/0007_absurd_workflows.sql
           cargo test --locked -p absurd-sdk -- --test-threads=1
 
+      # centaur-hand's exec_command loads the login shell's environment inside the
+      # call's yield time, 250 ms in tests/hand.rs. GitHub-hosted runners ship a
+      # login profile that can take longer, which fails the call before it starts.
+      - name: Drop the hosted runner's login profile
+        if: ${{ github.repository != 'paradigmxyz/centaur' }}
+        run: |
+          time bash -lc true
+          time bash -lic true
+          rm -f ~/.bash_profile ~/.bash_login ~/.profile ~/.bashrc
+          time bash -lc true
+
       # Every workspace crate not covered by its own service job above.
       - name: Test
         env:
